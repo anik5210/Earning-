@@ -1,0 +1,206 @@
+import telebot
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+from flask import Flask, request
+import sqlite3
+import time
+from threading import Thread
+
+# -------------------
+TOKEN = '8348525099:AAHZ1lZAT6VsWA1nKnIYmJ9rY6S9fSpgTig'
+MINI_APP_URL = 'https://t.me/CoinNexaBot'
+COINS_PER_AD = 20
+ADMIN_IDS = [1603214199]  # Admin ID active, but button hidden
+# -------------------
+
+bot = telebot.TeleBot(TOKEN)
+app = Flask(__name__)
+
+# --- DATABASE SETUP ---
+conn = sqlite3.connect('coinnexa.db', check_same_thread=False)
+cursor = conn.cursor()
+cursor.execute('''
+CREATE TABLE IF NOT EXISTS users(
+    chat_id INTEGER PRIMARY KEY,
+    balance INTEGER DEFAULT 0,
+    last_daily INTEGER DEFAULT 0
+)
+''')
+cursor.execute('''
+CREATE TABLE IF NOT EXISTS withdraw_requests(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER,
+    amount INTEGER,
+    method TEXT,
+    status TEXT DEFAULT 'pending',
+    requested_at INTEGER
+)
+''')
+conn.commit()
+
+# --- HELPER FUNCTIONS ---
+def add_user(chat_id):
+    cursor.execute("INSERT OR IGNORE INTO users(chat_id) VALUES(?)", (chat_id,))
+    conn.commit()
+
+def get_balance(chat_id):
+    cursor.execute("SELECT balance FROM users WHERE chat_id=?", (chat_id,))
+    result = cursor.fetchone()
+    return result[0] if result else 0
+
+def add_coins(chat_id, amount):
+    cursor.execute("UPDATE users SET balance = balance + ? WHERE chat_id=?", (amount, chat_id))
+    conn.commit()
+
+def can_claim_daily(chat_id):
+    cursor.execute("SELECT last_daily FROM users WHERE chat_id=?", (chat_id,))
+    last = cursor.fetchone()[0]
+    return time.time() - last >= 86400  # 24 hours
+
+def update_daily_time(chat_id):
+    cursor.execute("UPDATE users SET last_daily=? WHERE chat_id=?", (int(time.time()), chat_id))
+    conn.commit()
+
+def save_withdraw_request(chat_id, amount, method):
+    cursor.execute(
+        "INSERT INTO withdraw_requests(chat_id, amount, method, status, requested_at) VALUES(?,?,?,?,?)",
+        (chat_id, amount, method, 'pending', int(time.time()))
+    )
+    cursor.execute("UPDATE users SET balance = balance - ? WHERE chat_id=?", (amount, chat_id))
+    conn.commit()
+
+def get_pending_withdraws():
+    cursor.execute("SELECT id, chat_id, amount, method FROM withdraw_requests WHERE status='pending'")
+    return cursor.fetchall()
+
+def approve_withdraw(request_id):
+    cursor.execute("UPDATE withdraw_requests SET status='approved' WHERE id=?", (request_id,))
+    conn.commit()
+
+def deny_withdraw(request_id):
+    cursor.execute("UPDATE withdraw_requests SET status='denied' WHERE id=?", (request_id,))
+    cursor.execute("SELECT chat_id, amount FROM withdraw_requests WHERE id=?", (request_id,))
+    row = cursor.fetchone()
+    if row:
+        chat_id, amount = row
+        add_coins(chat_id, amount)
+    conn.commit()
+
+# --- START MESSAGE ---
+@bot.message_handler(commands=['start'])
+def start_message(message):
+    chat_id = message.chat.id
+    add_user(chat_id)
+
+    welcome_text = (
+        "👋 Welcome to CoinNexa Bot 💰\n\n"
+        "Earn coins by watching ads, completing tasks, and inviting friends.\n"
+        f"🎁 Daily Reward: 50 coins\n"
+        f"📺 Watch Ads: 20 coins per watch\n"
+        f"👥 Referral Bonus: 20 coins\n"
+        "💳 Minimum Withdraw: 2000 coins = 20 BDT\n\n"
+        "Press the buttons below to start earning!"
+    )
+
+    markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton("💰 Balance", callback_data="balance"))
+    markup.add(InlineKeyboardButton("🎁 Daily Reward", callback_data="daily_reward"))
+    markup.add(InlineKeyboardButton("📺 Watch Ads", callback_data="watch_ads"))
+    markup.add(InlineKeyboardButton("👥 Refer Friends", callback_data="refer"))
+    markup.add(InlineKeyboardButton("💳 Withdraw", callback_data="withdraw"))
+    markup.add(InlineKeyboardButton("🌐 Open Mini App", url=MINI_APP_URL))
+    # Admin Panel button hidden
+
+    bot.send_message(chat_id, welcome_text, reply_markup=markup)
+
+# --- CALLBACK HANDLER ---
+@bot.callback_query_handler(func=lambda call: True)
+def callback_handler(call):
+    chat_id = call.message.chat.id
+    add_user(chat_id)
+
+    # --- User Buttons ---
+    if call.data == "balance":
+        bot.send_message(chat_id, f"💰 Your balance: {get_balance(chat_id)} coins")
+    elif call.data == "daily_reward":
+        if can_claim_daily(chat_id):
+            add_coins(chat_id, 50)
+            update_daily_time(chat_id)
+            bot.send_message(chat_id, "🎁 You claimed your daily reward: 50 coins")
+        else:
+            bot.send_message(chat_id, "⏰ Already claimed today!")
+    elif call.data == "watch_ads":
+        bot.send_message(chat_id, f"🌐 Click below to watch ads", reply_markup=InlineKeyboardMarkup().add(
+            InlineKeyboardButton("📺 Open Mini App", url=MINI_APP_URL)
+        ))
+    elif call.data == "refer":
+        bot.send_message(chat_id, f"👥 Referral link:\nhttps://t.me/CoinNexaBot?start={chat_id}")
+    elif call.data == "withdraw":
+        balance = get_balance(chat_id)
+        if balance >= 2000:
+            msg = (
+                f"💳 Your balance: {balance} coins = {balance//100} BDT\n\n"
+                "Withdraw via:\n1️⃣ bKash\n2️⃣ Nagad\n\n"
+                "Reply: method phone_number (Example: bKash 017XXXXXXXX)"
+            )
+            bot.send_message(chat_id, msg)
+        else:
+            bot.send_message(chat_id, "💳 Minimum withdraw is 2000 coins = 20 BDT")
+
+# --- Admin Commands (No Button) ---
+@bot.message_handler(commands=['pending'])
+def admin_pending(message):
+    if message.chat.id in ADMIN_IDS:
+        pending = get_pending_withdraws()
+        if not pending:
+            bot.send_message(message.chat.id, "✅ No pending withdraw requests")
+        else:
+            for req in pending:
+                req_id, u_id, amount, method = req
+                bot.send_message(message.chat.id, f"ID: {req_id}\nUser: {u_id}\nAmount: {amount}\nMethod: {method}\n✅ Approve: /approve_{req_id} ❌ Deny: /deny_{req_id}")
+
+@bot.message_handler(func=lambda m: m.text.startswith("/approve_") or m.text.startswith("/deny_"))
+def admin_approve_deny(message):
+    if message.chat.id in ADMIN_IDS:
+        if message.text.startswith("/approve_"):
+            req_id = int(message.text.split("_")[1])
+            approve_withdraw(req_id)
+            bot.send_message(message.chat.id, f"✅ Withdraw request {req_id} approved")
+        elif message.text.startswith("/deny_"):
+            req_id = int(message.text.split("_")[1])
+            deny_withdraw(req_id)
+            bot.send_message(message.chat.id, f"❌ Withdraw request {req_id} denied")
+
+# --- HANDLE USER WITHDRAW MESSAGE ---
+@bot.message_handler(func=lambda message: True)
+def handle_withdraw_message(message):
+    chat_id = message.chat.id
+    text = message.text.strip()
+    balance = get_balance(chat_id)
+    if balance < 2000:
+        return
+    if text.lower().startswith("bkash") or text.lower().startswith("nagad"):
+        try:
+            method, phone = text.split()
+            save_withdraw_request(chat_id, balance, method.capitalize())
+            bot.send_message(chat_id, f"✅ Withdraw request submitted!\nMethod: {method.capitalize()}\nPhone: {phone}\nAmount: {balance} coins")
+        except:
+            bot.send_message(chat_id, "❌ Invalid format. Use: method phone_number\nExample: bKash 017XXXXXXXX")
+
+# --- FLASK ROUTE FOR MINI APP CALLBACK ---
+@app.route('/ad_completed', methods=['POST'])
+def ad_completed():
+    data = request.json
+    chat_id = data.get('chat_id')
+    if chat_id:
+        add_user(chat_id)
+        add_coins(chat_id, COINS_PER_AD)
+        bot.send_message(chat_id, f"🎉 You earned {COINS_PER_AD} coins for watching an ad!")
+        return {"status": "success"}, 200
+    return {"status": "failed"}, 400
+
+# --- RUN BOT & FLASK ---
+def run_flask():
+    app.run(host="0.0.0.0", port=5000)
+
+Thread(target=run_flask).start()
+bot.polling()
